@@ -2,7 +2,9 @@
 
 Use Universal Blue's prebuilt, signed NVIDIA driver on stock Fedora Workstation with Secure Boot.
 
-The usual Fedora NVIDIA setup builds the driver on your machine with RPM Fusion's `akmod-nvidia` and signs it with a key generated on that machine. That works for Secure Boot, but some software only trusts modules signed by well-known keys, such as Easy Anti-Cheat for Linux (EAC v2, used by Fortnite). [Universal Blue](https://universal-blue.org/) (Bazzite, Bluefin, Aurora) builds the NVIDIA open kernel modules in CI and signs them with its own published key. This script installs those modules on regular Fedora and keeps the kernel and driver in step.
+**Why:** this gets a Fedora + NVIDIA system ready for games that use Easy Anti-Cheat for Linux (EAC v2), such as Fortnite. EAC v2 requires Secure Boot and only trusts kernel modules signed by keys it recognizes. Fedora's kernel key and Universal Blue's key are on that list. The NVIDIA driver from RPM Fusion is not, because `akmod-nvidia` builds it on your machine and signs it with a key generated on that machine.
+
+[Universal Blue](https://universal-blue.org/) (Bazzite, Bluefin, Aurora) builds the NVIDIA open kernel modules in CI and signs them with its own published key. This script installs those modules on regular Fedora, alongside Fedora's own signed kernel, and keeps the two in step.
 
 > **Status:** early. The signature checks and the dnf transaction were tested against the real Universal Blue image on Fedora 45. The full `update` and `restore` runs have not been tested end to end yet. Read the script before running it as root.
 
@@ -31,16 +33,7 @@ ublue-nvidia-sync update     enroll the key (first run), then install or update 
 ublue-nvidia-sync restore    switch back to RPM Fusion's akmod-nvidia driver
 ```
 
-There is no timer. Nothing updates until you run `update`, and dnf always asks before changing anything. A handy way to run it is right after your normal update:
-
-```bash
-update() {
-  sudo dnf --refresh update "$@" || return
-  if [ -x /usr/local/sbin/ublue-nvidia-sync ]; then
-    sudo /usr/local/sbin/ublue-nvidia-sync update
-  fi
-}
-```
+There is no timer. Nothing updates until you run `update`, and dnf always asks before changing anything. Running it right after your normal `sudo dnf update` works well.
 
 Reboot after an update that installs a new driver. Until then the loaded kernel module and the installed libraries differ, and new GPU apps may fail to start.
 
