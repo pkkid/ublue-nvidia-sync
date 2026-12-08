@@ -66,6 +66,13 @@ Reboot after an update that installs a new driver. Until then the loaded kernel 
 
 Older kernels stay installed but lose the NVIDIA driver (the driver package is replaced, not added per kernel). Since dnf no longer installs kernels on its own, remove old ones yourself now and then: `sudo dnf remove --oldinstallonly --limit=3`.
 
+## Things to know
+
+- **Suspend and resume.** RPM Fusion's driver ships `nvidia-suspend`, `nvidia-resume` and `nvidia-hibernate` services. negativo17's packages, which Universal Blue uses, do not; they rely on module options in `/usr/lib/modprobe.d/nvidia.conf` instead. Test sleep and resume once after switching.
+- **Kernel arguments.** Both drivers blacklist nouveau with kernel arguments and remove them when uninstalled. The script re-applies the right ones after switching either way. Other arguments, such as the ones EAC needs, are not touched.
+- **Fedora release upgrades** (for example 45 to 46). Kernels are held back and the driver packages came from local files, so `dnf system-upgrade` may not handle them cleanly. Run `restore` first, upgrade, then run `update` again.
+- **Old kernels** lose the NVIDIA driver when a new one is installed, so they are only useful as a text-mode fallback.
+
 ## Restore
 
 ```bash

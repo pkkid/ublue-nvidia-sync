@@ -446,6 +446,13 @@ cmd_update() {
         [ -z "$old_default" ] || grubby --set-default "/boot/vmlinuz-$old_default" >/dev/null || true
     fi
 
+    # Both drivers keep nouveau off through kernel arguments. When RPM Fusion's packages are
+    # removed, their uninstall script strips those arguments, possibly after negativo17's install
+    # script added its own. Run negativo17's tool again so nouveau stays blacklisted.
+    if [ -x /usr/bin/nvidia-boot-update ]; then
+        /usr/bin/nvidia-boot-update post >/dev/null || warn "nvidia-boot-update failed; check that nouveau is blacklisted on the kernel command line."
+    fi
+
     step "Preparing kernel $kver"
     depmod -a "$kver"
     [ "$(nvidia_signer "$kver")" = "$UBLUE_SIGNER" ] || die "The installed nvidia module for $kver is not signed by Universal Blue."
@@ -511,6 +518,12 @@ cmd_restore() {
     [ "${#remove[@]}" -eq 0 ] || actions+=(--action=remove "${remove[@]}")
     dnf --refresh --setopt=installonly_limit=0 --setopt='disable_excludes=*' "do" --allowerasing "${actions[@]}" \
         || die "dnf did not finish. Nothing was changed by this step."
+
+    # negativo17's uninstall script removes its nouveau blacklist from the kernel arguments.
+    # Add RPM Fusion's again, the same ones its own install script sets.
+    grubby --update-kernel=ALL --remove-args='nomodeset' \
+        --args='rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core' >/dev/null \
+        || warn "Could not set the nouveau blacklist on the kernel command line."
 
     # The akmods key signs the driver built here. kmodgenca comes with akmods, installed just above.
     local akmods_key=/etc/pki/akmods/certs/public_key.der
