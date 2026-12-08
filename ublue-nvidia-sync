@@ -356,7 +356,11 @@ cmd_update() {
 
     # Universal Blue's package is named plain kmod-nvidia (RPM Fusion's are kmod-nvidia-<kernel>).
     local current
-    current=$(rpm -q --qf '%{version}' kmod-nvidia 2>/dev/null || true)
+    # rpm prints "package ... is not installed" to stdout, so only read the version when it is.
+    current=""
+    if rpm -q kmod-nvidia >/dev/null 2>&1; then
+        current=$(rpm -q --qf '%{version}\n' kmod-nvidia | sort -V | tail -1)
+    fi
     if [ -n "$current" ] && [ "$(printf '%s\n' "$current" "$driver" | sort -V | tail -1)" != "$driver" ]; then
         die "Universal Blue's build has NVIDIA $driver, older than the installed $current. Not downgrading."
     fi
