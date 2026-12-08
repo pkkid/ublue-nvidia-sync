@@ -442,8 +442,12 @@ cmd_update() {
             "do" --allowerasing "${actions[@]}" \
             || die "dnf did not finish, nothing was changed. If kernel $kver is no longer in Fedora's repos, wait for Universal Blue's next build."
         # Installing a kernel makes it the boot default right away. Put the old default back
-        # until the checks below pass, so a failure never leaves a kernel without a driver as default.
-        [ -z "$old_default" ] || grubby --set-default "/boot/vmlinuz-$old_default" >/dev/null || true
+        # until the checks below pass, but only if it still has a signed driver. Switching from
+        # RPM Fusion, or replacing an older Universal Blue build, removes the old kernel's driver,
+        # and then the new kernel is the better fallback.
+        if [ -n "$old_default" ] && [ "$old_default" != "$kver" ] && [ -n "$(nvidia_signer "$old_default")" ]; then
+            grubby --set-default "/boot/vmlinuz-$old_default" >/dev/null || true
+        fi
     fi
 
     # Both drivers keep nouveau off through kernel arguments. When RPM Fusion's packages are
