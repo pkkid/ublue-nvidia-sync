@@ -78,6 +78,8 @@ Installs RPM Fusion's `akmod-nvidia`, removes Universal Blue's and negativo17's 
 
 This script only handles the driver. EAC v2 also checks your boot setup (for example `lockdown=integrity`, IOMMU, kexec disabled) and reportedly refuses to run while unknown keys are enrolled in MOK. Check Epic's own guidance for the current requirements.
 
+`status` and `update` list any enrolled MOK other than Fedora's and Universal Blue's, with steps to remove it. The script never removes keys itself: anything signed by a removed key stops loading (VirtualBox, v4l2loopback and other DKMS/akmods modules). If one of them is RPM Fusion's akmods key, remove it only after `update` has switched you to Universal Blue's driver.
+
 ## Credits
 
 The approach comes from the [Fortnite on Linux guide by deandark](https://deandark.me/FortniteOnLinux/), which builds on an original script by AmilieFOSS. This is an independent rewrite. The drivers are built by [Universal Blue](https://github.com/ublue-os/akmods) and packaged by [negativo17](https://negativo17.org/). This project is not affiliated with Fedora, Universal Blue, negativo17, NVIDIA or Epic Games.

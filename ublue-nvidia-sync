@@ -126,6 +126,37 @@ saved_digest() {
     cat "$STATE_DIR/digest" 2>/dev/null || true
 }
 
+# Prints "<number>\t<name>" for each enrolled MOK other than Fedora's and Universal Blue's.
+other_moks() {
+    mokutil --list-enrolled 2>/dev/null | awk '
+        /^\[key [0-9]+\]/ { n = $2; sub(/\]/, "", n) }
+        /^ *Subject:/ && match($0, /CN=[^,\/]+/) {
+            cn = substr($0, RSTART + 3, RLENGTH - 3)
+            if (cn != "fedoraca" && cn != "ublue kernel") print n "\t" cn
+        }'
+}
+
+# Easy Anti-Cheat for Linux refuses to start while an unknown MOK is enrolled.
+# This only explains how to remove them; it never removes anything.
+warn_other_moks() {
+    local keys=() line
+    mapfile -t keys < <(other_moks)
+    [ "${#keys[@]}" -gt 0 ] || return 0
+    echo
+    warn "Other Machine Owner Keys are enrolled. Easy Anti-Cheat (Fortnite) will not start until they are removed:"
+    for line in "${keys[@]}"; do
+        printf '    key %s: %s\n' "${line%%$'\t'*}" "${line#*$'\t'}" >&2
+    done
+    cat >&2 <<'MSG'
+  Anything signed by these keys stops loading once they are removed, such as DKMS/akmods modules
+  like VirtualBox or v4l2loopback. If one is RPM Fusion's akmods key, remove it only after
+  'sudo ublue-nvidia-sync update' has switched you to Universal Blue's driver. To remove a key:
+    cd "$(mktemp -d)" && mokutil --export     # writes MOK-0001.der, MOK-0002.der, ... (key 1, key 2, ...)
+    sudo mokutil --delete MOK-000N.der         # N = key number above; pick a one-time password
+  Then reboot and choose 'Delete MOK' in the blue MOK Manager.
+MSG
+}
+
 # ---------------------------------------------------------------------------
 # status
 
@@ -167,6 +198,7 @@ cmd_status() {
     else
         printf '%-24s %s\n' "Universal Blue build:" "install skopeo to check"
     fi
+    warn_other_moks
 }
 
 # ---------------------------------------------------------------------------
@@ -305,6 +337,7 @@ cmd_update() {
             echo "Already installed. Reboot to start kernel $kernel."
         fi
         write_override
+        warn_other_moks
         return 0
     fi
 
@@ -429,6 +462,7 @@ cmd_update() {
     if [ "$kver" != "$running" ]; then
         echo "Reboot before starting games or GPU apps; the running driver no longer matches the installed one."
     fi
+    warn_other_moks
 }
 
 # Keeps dnf from installing kernels or RPM Fusion's NVIDIA packages on its own.
