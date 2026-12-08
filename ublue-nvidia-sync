@@ -85,7 +85,12 @@ check_system() {
     FEDORA=$VERSION_ID
     [[ "$FEDORA" =~ ^[0-9]+$ ]] || die "Unexpected Fedora version '$FEDORA'."
     IMAGE=ghcr.io/ublue-os/akmods-nvidia-open:main-$FEDORA
-    lspci -n -d 10de: 2>/dev/null | grep -Eq ' 03(00|02): ' || die "No NVIDIA GPU found."
+    # PCI vendor 0x10de is NVIDIA, class 0x03xxxx is a display controller.
+    local dev found=no
+    for dev in /sys/bus/pci/devices/*; do
+        [ "$(cat "$dev/vendor")" = 0x10de ] && [[ "$(cat "$dev/class")" == 0x03* ]] && found=yes
+    done
+    [ "$found" = yes ] || die "No NVIDIA GPU found."
 }
 
 secure_boot_on() {
@@ -285,8 +290,9 @@ cmd_update() {
     ensure_ublue_key
     ensure_n17_key
 
-    local info digest kernel running
+    local info digest kernel running old_default
     running=$(uname -r)
+    old_default=$(default_kernel)
     step "Checking Universal Blue's latest build"
     info=$(remote_image) || exit 1
     read -r digest kernel <<<"$info"
@@ -314,6 +320,13 @@ cmd_update() {
     driver=$(rpm -qp --nosignature --qf '%{version}' "$kmod")
     [[ "$kver" =~ ^[0-9][0-9A-Za-z._+-]*\.x86_64$ ]] || die "Could not tell which kernel the driver is for."
     [ "$kver" = "$kernel" ] || warn "Image label says kernel $kernel, the driver is built for $kver. Using $kver."
+
+    # Universal Blue's package is named plain kmod-nvidia (RPM Fusion's are kmod-nvidia-<kernel>).
+    local current
+    current=$(rpm -q --qf '%{version}' kmod-nvidia 2>/dev/null || true)
+    if [ -n "$current" ] && [ "$(printf '%s\n' "$current" "$driver" | sort -V | tail -1)" != "$driver" ]; then
+        die "Universal Blue's build has NVIDIA $driver, older than the installed $current. Not downgrading."
+    fi
 
     local drivers=("$WORK"/root/rpms/nvidia/*.x86_64.rpm "$WORK"/root/rpms/nvidia/*.i686.rpm "$WORK"/root/rpms/nvidia/*.noarch.rpm)
     [ "${#drivers[@]}" -gt 0 ] || die "The image has no NVIDIA driver packages."
@@ -386,7 +399,7 @@ cmd_update() {
 
         step "Installing (dnf asks before changing anything)"
         # installonly_limit=0: never let dnf drop the kernel being installed when it is older than others.
-        dnf --setopt=installonly_limit=0 \
+        dnf --refresh --setopt=installonly_limit=0 \
             --setopt=localpkg_gpgcheck=0 \
             --setopt='disable_excludes=*' \
             --repofrompath="$N17_REPO_ID,https://negativo17.org/repos/nvidia/fedora-$FEDORA/x86_64/" \
@@ -395,6 +408,9 @@ cmd_update() {
             --setopt="$N17_REPO_ID.includepkgs=nvidia-driver-selinux" \
             "do" --allowerasing "${actions[@]}" \
             || die "dnf did not finish, nothing was changed. If kernel $kver is no longer in Fedora's repos, wait for Universal Blue's next build."
+        # Installing a kernel makes it the boot default right away. Put the old default back
+        # until the checks below pass, so a failure never leaves a kernel without a driver as default.
+        [ -z "$old_default" ] || grubby --set-default "/boot/vmlinuz-$old_default" >/dev/null || true
     fi
 
     step "Preparing kernel $kver"
@@ -442,45 +458,53 @@ EOF
 cmd_restore() {
     need_root
     check_system
-    need_cmd mokutil akmods kmodgenca dracut grubby
+    need_cmd mokutil dracut grubby
 
     dnf repolist --enabled 2>/dev/null | grep -q '^rpmfusion-nonfree ' \
         || die "RPM Fusion nonfree is not enabled. See https://rpmfusion.org/Configuration"
 
-    # The akmods key signs the driver RPM Fusion builds on this machine. It must be enrolled too.
-    local akmods_key=/etc/pki/akmods/certs/public_key.der
-    [ -f "$akmods_key" ] || kmodgenca -a
-    if ! mokutil --test-key "$akmods_key" 2>&1 | grep -q 'already enrolled'; then
-        if ! mokutil --test-key "$akmods_key" 2>&1 | grep -q 'enrollment request'; then
-            step "Enrolling this machine's akmods key"
-            echo "Pick a one-time password. You type it again after rebooting, in the blue MOK Manager."
-            mokutil --import "$akmods_key" || die "mokutil could not queue the key."
-        fi
-        warn "Reboot and choose 'Enroll MOK' after this finishes, or the RPM Fusion driver will not load."
-    fi
+    local kver
+    kver=$(default_kernel)
+    [ -n "$kver" ] || kver=$(uname -r)
 
     local remove=()
     mapfile -t remove < <(rpm -qa --qf '%{name}\n' 'kmod-nvidia*' 'nvidia-driver*' 'nvidia-kmod-common' \
         'nvidia-libXNVCtrl*' 'libnvidia-*' 'xorg-x11-nvidia' 'nvidia-xconfig' | sort -u)
 
+    # akmods builds the driver on this machine, so it needs the headers for the target kernel.
     step "Switching to RPM Fusion's driver (dnf asks before changing anything)"
-    local actions=(--action=install akmod-nvidia xorg-x11-drv-nvidia-cuda)
+    local actions=(--action=install akmod-nvidia xorg-x11-drv-nvidia-cuda "kernel-devel-$kver")
     [ "${#remove[@]}" -eq 0 ] || actions+=(--action=remove "${remove[@]}")
-    dnf --setopt='disable_excludes=*' "do" --allowerasing "${actions[@]}" \
+    dnf --refresh --setopt=installonly_limit=0 --setopt='disable_excludes=*' "do" --allowerasing "${actions[@]}" \
         || die "dnf did not finish. Nothing was changed by this step."
 
-    local kver
-    kver=$(default_kernel)
-    [ -n "$kver" ] || kver=$(uname -r)
-    step "Building the RPM Fusion driver for $kver"
-    akmods --force --kernels "$kver" || die "akmods could not build the driver for $kver."
+    # The akmods key signs the driver built here. kmodgenca comes with akmods, installed just above.
+    local akmods_key=/etc/pki/akmods/certs/public_key.der
+    [ -s "$akmods_key" ] || kmodgenca -a
+
+    step "Building the RPM Fusion driver for $kver (a few minutes)"
+    # akmods' exit status is not reliable, so check for the module afterwards.
+    akmods --force --kernels "$kver" || true
+    modinfo -k "$kver" -F version nvidia >/dev/null 2>&1 \
+        || die "The RPM Fusion driver did not build for $kver. Don't reboot yet. Logs: /var/cache/akmods/nvidia/"
     dracut --force --kver "$kver" || die "Could not rebuild the initramfs for $kver."
 
     rm -f "$OVERRIDE"
     rm -rf "$STATE_DIR"
 
     echo
-    echo "Done. Fedora kernel updates and RPM Fusion's driver are back to normal. Reboot to use them."
+    echo "Done. Fedora kernel updates and RPM Fusion's driver are back to normal."
+    case "$(mokutil --test-key "$akmods_key" 2>&1 || true)" in
+        *"already enrolled"*)
+            echo "Reboot when ready." ;;
+        *"enrollment request"*)
+            echo "Reboot and choose 'Enroll MOK' in the blue MOK Manager, or the driver will not load." ;;
+        *)
+            step "Enrolling this machine's akmods key"
+            echo "Pick a one-time password. You type it again after rebooting, in the blue MOK Manager."
+            mokutil --import "$akmods_key" || die "mokutil could not queue the key. The driver will not load until it is enrolled."
+            echo "Reboot and choose 'Enroll MOK', or the driver will not load." ;;
+    esac
     echo "The Universal Blue key is still enrolled. To remove it: sudo mokutil --delete $UBLUE_KEY"
 }
 
