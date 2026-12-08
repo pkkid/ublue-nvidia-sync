@@ -1,0 +1,495 @@
+#!/usr/bin/bash
+# ublue-nvidia-sync
+# Run Universal Blue's prebuilt, signed NVIDIA driver on stock Fedora with Secure Boot.
+#
+# Usage:
+#   ublue-nvidia-sync status     show what is installed and what Universal Blue has built (no root)
+#   ublue-nvidia-sync update     enroll the key (first run), then install or update kernel + driver
+#   ublue-nvidia-sync restore    switch back to RPM Fusion's akmod-nvidia driver
+#
+# SPDX-License-Identifier: 0BSD
+# https://github.com/pkkid/ublue-nvidia-sync
+
+set -euo pipefail
+shopt -s nullglob
+export LC_ALL=C
+
+readonly PROG=ublue-nvidia-sync
+readonly KEY_DIR=/etc/pki/$PROG
+readonly STATE_DIR=/var/lib/$PROG
+readonly OVERRIDE=/etc/dnf/repos.override.d/80-$PROG.repo
+readonly LOCK=/run/$PROG.lock
+
+# Universal Blue's akmods signing certificate. The hash pins the exact certificate.
+readonly UBLUE_KEY_URL=https://raw.githubusercontent.com/ublue-os/akmods/main/certs/public_key.der
+readonly UBLUE_KEY_SHA256=4e5c68474cb133fd8984d9599762cece9100c3e6cd8a9709aeaabd85dd9e70d1
+readonly UBLUE_KEY=$KEY_DIR/ublue-akmods.der
+readonly UBLUE_SIGNER="ublue kernel"
+
+# negativo17 builds the NVIDIA userspace packages that Universal Blue ships.
+# Its key verifies those RPMs, and its repo provides nvidia-driver-selinux.
+readonly N17_KEY_URL=https://negativo17.org/repos/RPM-GPG-KEY-slaanesh
+readonly N17_KEY_FPR=0C5D0F470484AE2FC40A9B6597F3008993E8909B
+readonly N17_KEY=$KEY_DIR/negativo17.asc
+readonly N17_REPO_ID=$PROG-negativo17
+
+# Kernel packages held back from Fedora's repos, so a kernel only arrives with a driver built for it.
+readonly KERNEL_PKGS=(kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra
+                      kernel-devel kernel-devel-matched kernel-uki-virt)
+# Always installed with a new kernel. The optional ones follow what is installed now.
+readonly KERNEL_BASE=(kernel kernel-core kernel-modules kernel-modules-core)
+readonly KERNEL_OPTIONAL=(kernel-modules-extra kernel-devel kernel-devel-matched)
+
+# Fedora packages the NVIDIA driver needs on a desktop. RPM Fusion's driver pulled these in,
+# negativo17's does not, so they are always named here, which also keeps dnf from autoremoving them.
+readonly DESKTOP_PKGS=(egl-wayland.x86_64 egl-wayland.i686 libva-nvidia-driver.x86_64)
+
+WORK=""
+
+die()  { printf '\e[31mError:\e[0m %s\n' "$*" >&2; exit 1; }
+warn() { printf '\e[33mWarning:\e[0m %s\n' "$*" >&2; }
+step() { printf '\e[1m==> %s\e[0m\n' "$*"; }
+
+usage() {
+    sed -n '2,8s/^# \{0,1\}//p' "$0"
+    exit "${1:-0}"
+}
+
+cleanup() {
+    [ -z "$WORK" ] || rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || die "Run this with sudo."
+    exec 9>"$LOCK"
+    flock -n 9 || die "Another $PROG is already running."
+}
+
+need_cmd() {
+    local cmd
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null || die "'$cmd' is missing. Install it with: sudo dnf install $cmd"
+    done
+}
+
+# Sets FEDORA (release number) and IMAGE (Universal Blue image for it).
+check_system() {
+    [ "$(uname -m)" = x86_64 ] || die "Only x86_64 is supported."
+    [ -r /etc/os-release ] || die "Cannot read /etc/os-release."
+    local ID="" VERSION_ID=""
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    [ "$ID" = fedora ] || die "This is for Fedora, found '$ID'."
+    [ ! -e /run/ostree-booted ] || die "Atomic Fedora (Silverblue, Kinoite, ...) is not supported. Use Bazzite or Bluefin instead."
+    FEDORA=$VERSION_ID
+    [[ "$FEDORA" =~ ^[0-9]+$ ]] || die "Unexpected Fedora version '$FEDORA'."
+    IMAGE=ghcr.io/ublue-os/akmods-nvidia-open:main-$FEDORA
+    lspci -n -d 10de: 2>/dev/null | grep -Eq ' 03(00|02): ' || die "No NVIDIA GPU found."
+}
+
+secure_boot_on() {
+    mokutil --sb-state 2>/dev/null | grep -q '^SecureBoot enabled'
+}
+
+# Kernel the bootloader starts by default, e.g. 7.3.8-300.fc45.x86_64. Empty if unknown
+# (grubby needs root to read the boot entries).
+default_kernel() {
+    local path
+    path=$(grubby --default-kernel 2>/dev/null) || return 0
+    [[ "$path" == /boot/vmlinuz-?* ]] && echo "${path#/boot/vmlinuz-}"
+    return 0
+}
+
+# Signer of the nvidia module installed for a kernel, empty if none.
+nvidia_signer() {
+    modinfo -k "$1" -F signer nvidia 2>/dev/null || true
+}
+
+# Prints "<digest> <kernel>" for the newest Universal Blue image, without downloading it.
+remote_image() {
+    local out digest label
+    out=$(skopeo inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.image.version"}}' "docker://$IMAGE") \
+        || die "Could not reach $IMAGE."
+    read -r digest label <<<"$out"
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "Unexpected image digest '$digest'."
+    # The label looks like 7.3.8-300.fc45.x86_64-20261205: kernel, then build date.
+    echo "$digest ${label%-*}"
+}
+
+saved_digest() {
+    cat "$STATE_DIR/digest" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# status
+
+cmd_status() {
+    check_system
+    local running default signer
+    running=$(uname -r)
+    default=$(default_kernel)
+
+    printf '%-24s %s\n' "Fedora:" "$FEDORA"
+    printf '%-24s %s\n' "Secure Boot:" "$(secure_boot_on && echo enabled || echo DISABLED)"
+    printf '%-24s %s\n' "Running kernel:" "$running"
+    signer=$(nvidia_signer "$running")
+    printf '%-24s %s\n' "  nvidia signed by:" "${signer:-no nvidia module}"
+    if [ -z "$default" ]; then
+        printf '%-24s %s\n' "Default boot kernel:" "unknown (run with sudo to see it)"
+    elif [ "$default" != "$running" ]; then
+        printf '%-24s %s (reboot to use it)\n' "Default boot kernel:" "$default"
+        signer=$(nvidia_signer "$default")
+        printf '%-24s %s\n' "  nvidia signed by:" "${signer:-no nvidia module}"
+    fi
+    if [ -f "$UBLUE_KEY" ]; then
+        printf '%-24s %s\n' "Universal Blue key:" "$(mokutil --test-key "$UBLUE_KEY" 2>&1 | sed "s@^$UBLUE_KEY @@")"
+    else
+        printf '%-24s %s\n' "Universal Blue key:" "not downloaded yet"
+    fi
+    printf '%-24s %s\n' "Kernel updates:" "$([ -f "$OVERRIDE" ] && echo "held by $PROG" || echo "from Fedora (not managed)")"
+
+    if command -v skopeo >/dev/null; then
+        local info digest kernel
+        info=$(remote_image) || exit 1
+        read -r digest kernel <<<"$info"
+        printf '%-24s %s\n' "Universal Blue build:" "kernel $kernel"
+        if [ "$digest" = "$(saved_digest)" ]; then
+            printf '%-24s %s\n' "" "already installed"
+        else
+            printf '%-24s %s\n' "" "not installed, run: sudo $PROG update"
+        fi
+    else
+        printf '%-24s %s\n' "Universal Blue build:" "install skopeo to check"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# keys
+
+# Downloads the Universal Blue certificate and makes sure it is enrolled as a MOK.
+# Exits (asking for a reboot) when enrollment still has to happen.
+ensure_ublue_key() {
+    mkdir -p "$KEY_DIR"
+    if [ ! -f "$UBLUE_KEY" ] || ! echo "$UBLUE_KEY_SHA256  $UBLUE_KEY" | sha256sum -c --status; then
+        step "Downloading the Universal Blue signing certificate"
+        curl -fsSL -o "$UBLUE_KEY.tmp" "$UBLUE_KEY_URL" || die "Could not download $UBLUE_KEY_URL"
+        echo "$UBLUE_KEY_SHA256  $UBLUE_KEY.tmp" | sha256sum -c --status \
+            || { rm -f "$UBLUE_KEY.tmp"; die "The downloaded certificate does not match the pinned SHA-256. Stopping."; }
+        mv "$UBLUE_KEY.tmp" "$UBLUE_KEY"
+    fi
+
+    local result
+    result=$(mokutil --test-key "$UBLUE_KEY" 2>&1 || true)
+    case "$result" in
+        *"already enrolled"*)
+            return 0 ;;
+        *"enrollment request"*)
+            die "The Universal Blue key is waiting to be enrolled. Reboot, choose 'Enroll MOK' in the blue MOK Manager, then run this again." ;;
+    esac
+
+    step "Enrolling the Universal Blue key"
+    cat <<EOF
+Secure Boot only loads kernel modules signed by a key it trusts. This adds
+Universal Blue's key to your Machine Owner Keys (MOK).
+
+Pick a one-time password below. You type it once more after the next reboot.
+EOF
+    mokutil --import "$UBLUE_KEY" || die "mokutil could not queue the key."
+    cat <<EOF
+
+Next steps:
+  1. Reboot.
+  2. In the blue MOK Manager screen: Enroll MOK > Continue > Yes, type the password, Reboot.
+  3. Run: sudo $PROG update
+EOF
+    exit 0
+}
+
+# Downloads negativo17's key and checks its fingerprint.
+ensure_n17_key() {
+    mkdir -p "$KEY_DIR"
+    if [ ! -f "$N17_KEY" ] || [ "$(key_fpr "$N17_KEY")" != "$N17_KEY_FPR" ]; then
+        curl -fsSL -o "$N17_KEY.tmp" "$N17_KEY_URL" || die "Could not download $N17_KEY_URL"
+        [ "$(key_fpr "$N17_KEY.tmp")" = "$N17_KEY_FPR" ] \
+            || { rm -f "$N17_KEY.tmp"; die "negativo17's key does not match the pinned fingerprint. Stopping."; }
+        mv "$N17_KEY.tmp" "$N17_KEY"
+    fi
+}
+
+# Primary key fingerprint of a single-key file, empty if it holds anything else.
+key_fpr() {
+    gpg --show-keys --with-colons "$1" 2>/dev/null \
+        | awk -F: '$1=="pub"{n++; want=1; next} $1=="fpr" && want {f=$10; want=0} END{if (n==1) print f}'
+}
+
+# verify_rpms <keyfile> <rpm>...: every RPM must carry a valid signature from that one key.
+verify_rpms() {
+    local keyfile=$1; shift
+    local ring out rpm
+    ring=$(mktemp -d "$WORK/keyring.XXXXXX")
+    local opts=(--dbpath "$ring" --define "_keyring fs" --define "_keyringpath $ring/keys")
+    rpmkeys "${opts[@]}" --import "$keyfile" || die "Could not load $keyfile."
+    for rpm in "$@"; do
+        out=$(rpmkeys "${opts[@]}" --checksig "$rpm" 2>&1) || die "Signature check failed: $out"
+        [[ "$out" == *": digests signatures OK" ]] || die "Signature check failed: $out"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# update
+
+# Downloads the image by digest and unpacks it into $WORK/root.
+fetch_image() {
+    local digest=$1 layout=$WORK/oci manifest hex
+    step "Downloading the Universal Blue image (about 800 MB)"
+    skopeo copy --quiet "docker://${IMAGE%:*}@$digest" "oci:$layout:image" || die "Download failed."
+
+    mkdir -p "$WORK/root"
+    manifest=$(python3 -I -c '
+import json, sys
+index = json.load(open(sys.argv[1] + "/index.json"))
+print(index["manifests"][0]["digest"].split(":", 1)[1])' "$layout") || die "Unreadable image index."
+    for hex in $(python3 -I -c '
+import json, sys
+for layer in json.load(open(sys.argv[1]))["layers"]:
+    print(layer["digest"].split(":", 1)[1])' "$layout/blobs/sha256/$manifest"); do
+        [[ "$hex" =~ ^[0-9a-f]{64}$ ]] || die "Unexpected layer digest."
+        tar -xf "$layout/blobs/sha256/$hex" -C "$WORK/root" --no-same-owner --no-same-permissions \
+            || die "Could not unpack the image."
+        rm -f "$layout/blobs/sha256/$hex"
+    done
+    rm -rf "$layout"
+}
+
+# installed_same <rpm file>: true when exactly this build is installed, from the same vendor.
+installed_same() {
+    local nevra vendor
+    nevra=$(rpm -qp --nosignature --qf '%{name}-%{epochnum}:%{version}-%{release}.%{arch}' "$1")
+    vendor=$(rpm -qp --nosignature --qf '%{vendor}' "$1")
+    rpm -q --qf '%{name}-%{epochnum}:%{version}-%{release}.%{arch}\t%{vendor}\n' "$(rpm -qp --nosignature --qf '%{name}.%{arch}' "$1")" 2>/dev/null \
+        | grep -qxF "$nevra"$'\t'"$vendor"
+}
+
+# installed_nevra <rpm file>: true when this exact build is installed, from any vendor.
+installed_nevra() {
+    rpm -q "$(rpm -qp --nosignature --qf '%{name}-%{version}-%{release}.%{arch}' "$1")" >/dev/null 2>&1
+}
+
+cmd_update() {
+    need_root
+    check_system
+    need_cmd skopeo mokutil curl gpg python3 rpm2cpio cpio grubby dracut
+    secure_boot_on || die "Secure Boot is disabled. This setup only makes sense with Secure Boot on."
+
+    ensure_ublue_key
+    ensure_n17_key
+
+    local info digest kernel running
+    running=$(uname -r)
+    step "Checking Universal Blue's latest build"
+    info=$(remote_image) || exit 1
+    read -r digest kernel <<<"$info"
+    echo "Universal Blue has built NVIDIA for kernel $kernel."
+
+    if [ "$digest" = "$(saved_digest)" ] && [ "$(nvidia_signer "$kernel")" = "$UBLUE_SIGNER" ]; then
+        if [ "$kernel" = "$running" ]; then
+            echo "Already up to date."
+        else
+            echo "Already installed. Reboot to start kernel $kernel."
+        fi
+        write_override
+        return 0
+    fi
+
+    WORK=$(mktemp -d /var/tmp/$PROG.XXXXXX)
+    fetch_image "$digest"
+
+    # --- Read and check what the image contains.
+    local kmods=("$WORK"/root/rpms/kmods/kmod-nvidia-*.rpm)
+    [ "${#kmods[@]}" -eq 1 ] || die "Expected one kmod-nvidia package in the image, found ${#kmods[@]}."
+    local kmod=${kmods[0]}
+    local kver driver
+    kver=$(rpm -qpl --nosignature "$kmod" | sed -nE 's@^/(usr/)?lib/modules/([^/]+)/.*/nvidia\.ko[^/]*$@\2@p' | sort -u)
+    driver=$(rpm -qp --nosignature --qf '%{version}' "$kmod")
+    [[ "$kver" =~ ^[0-9][0-9A-Za-z._+-]*\.x86_64$ ]] || die "Could not tell which kernel the driver is for."
+    [ "$kver" = "$kernel" ] || warn "Image label says kernel $kernel, the driver is built for $kver. Using $kver."
+
+    local drivers=("$WORK"/root/rpms/nvidia/*.x86_64.rpm "$WORK"/root/rpms/nvidia/*.i686.rpm "$WORK"/root/rpms/nvidia/*.noarch.rpm)
+    [ "${#drivers[@]}" -gt 0 ] || die "The image has no NVIDIA driver packages."
+    local rpm
+    for rpm in "${drivers[@]}"; do
+        [ "$(rpm -qp --nosignature --qf '%{version}' "$rpm")" = "$driver" ] || die "${rpm##*/} does not match driver version $driver."
+    done
+
+    # Kernel packages come from Fedora's own repos, where dnf checks Fedora's signature.
+    # The image also carries kernel RPMs, but those are unsigned rebuilds, so they are never used.
+    local kernel_specs=() name
+    local wanted=("${KERNEL_BASE[@]}")
+    for name in "${KERNEL_OPTIONAL[@]}"; do
+        rpm -q "$name" >/dev/null 2>&1 && wanted+=("$name")
+    done
+    for name in "${wanted[@]}"; do
+        rpm -q "$name-$kver" >/dev/null 2>&1 || kernel_specs+=("$name-$kver")
+    done
+
+    step "Verifying signatures"
+    verify_rpms "$N17_KEY" "${drivers[@]}"
+    echo "Driver packages: signed by negativo17."
+
+    mkdir "$WORK/kmod"
+    (cd "$WORK/kmod" && rpm2cpio "$kmod" | cpio -idm --quiet --no-absolute-filenames) || die "Could not unpack ${kmod##*/}."
+    local modules=()
+    mapfile -d '' -t modules < <(find "$WORK/kmod" -type f -name 'nvidia*.ko*' -print0)
+    [ "${#modules[@]}" -gt 0 ] || die "No NVIDIA modules in ${kmod##*/}."
+    local module
+    for module in "${modules[@]}"; do
+        [ "$(modinfo -F signer "$module")" = "$UBLUE_SIGNER" ] || die "${module##*/} is not signed by Universal Blue."
+        [[ "$(modinfo -F vermagic "$module")" == "$kver "* ]] || die "${module##*/} is built for another kernel."
+    done
+    echo "Kernel modules: ${#modules[@]} modules signed by '$UBLUE_SIGNER'."
+
+    # --- Plan the transaction.
+    local install=() reinstall=() remove=()
+    install+=("${kernel_specs[@]}" "${DESKTOP_PKGS[@]}")
+    installed_nevra "$kmod" || install+=("$kmod")
+    for rpm in "${drivers[@]}"; do
+        if installed_same "$rpm"; then
+            continue
+        elif installed_nevra "$rpm"; then
+            reinstall+=("$rpm")   # same version from another vendor, e.g. RPM Fusion
+        else
+            install+=("$rpm")
+        fi
+    done
+
+    local kmod_name
+    kmod_name=$(rpm -qp --nosignature --qf '%{name}' "$kmod")
+    mapfile -t remove < <(rpm -qa --qf '%{name}\n' 'akmod-nvidia*' 'xorg-x11-drv-nvidia*' 'kmod-nvidia*' \
+        | grep -vxF "$kmod_name" | sort -u)
+
+    if [ "${#install[@]}" -eq "${#DESKTOP_PKGS[@]}" ] && [ "${#reinstall[@]}" -eq 0 ] && [ "${#remove[@]}" -eq 0 ]; then
+        echo "Kernel $kver and NVIDIA $driver are already installed."
+    else
+        echo
+        echo "Kernel:  $kver"
+        echo "NVIDIA:  $driver (Universal Blue)"
+        [ "${#remove[@]}" -eq 0 ] || echo "Removing: ${remove[*]}"
+        [ "$kver" = "$running" ] || [ "$(printf '%s\n' "$running" "$kver" | sort -V | tail -1)" = "$kver" ] \
+            || warn "Kernel $kver is older than the running kernel $running. Universal Blue has not caught up yet."
+        echo
+
+        local actions=()
+        [ "${#install[@]}" -eq 0 ] || actions+=(--action=install "${install[@]}")
+        [ "${#reinstall[@]}" -eq 0 ] || actions+=(--action=reinstall "${reinstall[@]}")
+        [ "${#remove[@]}" -eq 0 ] || actions+=(--action=remove "${remove[@]}")
+
+        step "Installing (dnf asks before changing anything)"
+        # installonly_limit=0: never let dnf drop the kernel being installed when it is older than others.
+        dnf --setopt=installonly_limit=0 \
+            --setopt=localpkg_gpgcheck=0 \
+            --setopt='disable_excludes=*' \
+            --repofrompath="$N17_REPO_ID,https://negativo17.org/repos/nvidia/fedora-$FEDORA/x86_64/" \
+            --setopt="$N17_REPO_ID.gpgcheck=1" \
+            --setopt="$N17_REPO_ID.gpgkey=file://$N17_KEY" \
+            --setopt="$N17_REPO_ID.includepkgs=nvidia-driver-selinux" \
+            "do" --allowerasing "${actions[@]}" \
+            || die "dnf did not finish, nothing was changed. If kernel $kver is no longer in Fedora's repos, wait for Universal Blue's next build."
+    fi
+
+    step "Preparing kernel $kver"
+    depmod -a "$kver"
+    [ "$(nvidia_signer "$kver")" = "$UBLUE_SIGNER" ] || die "The installed nvidia module for $kver is not signed by Universal Blue."
+    [ "$(modinfo -k "$kver" -F version nvidia)" = "$driver" ] || die "The installed nvidia module is not version $driver."
+    dracut --force --kver "$kver" || die "Could not rebuild the initramfs for $kver."
+    grubby --set-default "/boot/vmlinuz-$kver" >/dev/null || die "Could not make $kver the default kernel."
+
+    mkdir -p "$STATE_DIR"
+    echo "$digest" >"$STATE_DIR/digest"
+    write_override
+
+    echo
+    echo "Done. Kernel $kver with NVIDIA $driver is the default boot entry."
+    if [ "$kver" != "$running" ]; then
+        echo "Reboot before starting games or GPU apps; the running driver no longer matches the installed one."
+    fi
+}
+
+# Keeps dnf from installing kernels or RPM Fusion's NVIDIA packages on its own.
+write_override() {
+    local list
+    list=$(IFS=,; echo "${KERNEL_PKGS[*]}")
+    mkdir -p "${OVERRIDE%/*}"
+    cat >"$OVERRIDE.tmp" <<EOF
+# Written by $PROG. Remove it with: sudo $PROG restore
+# Kernels come through $PROG, together with a matching signed NVIDIA driver.
+[fedora]
+excludepkgs=$list
+
+[updates*]
+excludepkgs=$list
+
+# Keeps RPM Fusion's NVIDIA packages from replacing Universal Blue's.
+[rpmfusion-nonfree*]
+excludepkgs=*nvidia*
+EOF
+    mv "$OVERRIDE.tmp" "$OVERRIDE"
+}
+
+# ---------------------------------------------------------------------------
+# restore
+
+cmd_restore() {
+    need_root
+    check_system
+    need_cmd mokutil akmods kmodgenca dracut grubby
+
+    dnf repolist --enabled 2>/dev/null | grep -q '^rpmfusion-nonfree ' \
+        || die "RPM Fusion nonfree is not enabled. See https://rpmfusion.org/Configuration"
+
+    # The akmods key signs the driver RPM Fusion builds on this machine. It must be enrolled too.
+    local akmods_key=/etc/pki/akmods/certs/public_key.der
+    [ -f "$akmods_key" ] || kmodgenca -a
+    if ! mokutil --test-key "$akmods_key" 2>&1 | grep -q 'already enrolled'; then
+        if ! mokutil --test-key "$akmods_key" 2>&1 | grep -q 'enrollment request'; then
+            step "Enrolling this machine's akmods key"
+            echo "Pick a one-time password. You type it again after rebooting, in the blue MOK Manager."
+            mokutil --import "$akmods_key" || die "mokutil could not queue the key."
+        fi
+        warn "Reboot and choose 'Enroll MOK' after this finishes, or the RPM Fusion driver will not load."
+    fi
+
+    local remove=()
+    mapfile -t remove < <(rpm -qa --qf '%{name}\n' 'kmod-nvidia*' 'nvidia-driver*' 'nvidia-kmod-common' \
+        'nvidia-libXNVCtrl*' 'libnvidia-*' 'xorg-x11-nvidia' 'nvidia-xconfig' | sort -u)
+
+    step "Switching to RPM Fusion's driver (dnf asks before changing anything)"
+    local actions=(--action=install akmod-nvidia xorg-x11-drv-nvidia-cuda)
+    [ "${#remove[@]}" -eq 0 ] || actions+=(--action=remove "${remove[@]}")
+    dnf --setopt='disable_excludes=*' "do" --allowerasing "${actions[@]}" \
+        || die "dnf did not finish. Nothing was changed by this step."
+
+    local kver
+    kver=$(default_kernel)
+    [ -n "$kver" ] || kver=$(uname -r)
+    step "Building the RPM Fusion driver for $kver"
+    akmods --force --kernels "$kver" || die "akmods could not build the driver for $kver."
+    dracut --force --kver "$kver" || die "Could not rebuild the initramfs for $kver."
+
+    rm -f "$OVERRIDE"
+    rm -rf "$STATE_DIR"
+
+    echo
+    echo "Done. Fedora kernel updates and RPM Fusion's driver are back to normal. Reboot to use them."
+    echo "The Universal Blue key is still enrolled. To remove it: sudo mokutil --delete $UBLUE_KEY"
+}
+
+# ---------------------------------------------------------------------------
+
+case "${1:-}" in
+    status)          cmd_status ;;
+    update)          cmd_update ;;
+    restore)         cmd_restore ;;
+    -h|--help|help)  usage 0 ;;
+    *)               usage 1 ;;
+esac
