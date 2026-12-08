@@ -7,7 +7,7 @@
 #   ublue-nvidia-sync update     enroll the key (first run), then install or update kernel + driver
 #   ublue-nvidia-sync restore    switch back to RPM Fusion's akmod-nvidia driver
 #
-# SPDX-License-Identifier: 0BSD
+# SPDX-License-Identifier: MIT
 # https://github.com/pkkid/ublue-nvidia-sync
 
 set -euo pipefail

@@ -91,4 +91,4 @@ The approach comes from the [Fortnite on Linux guide by deandark](https://deanda
 
 ## License
 
-[0BSD](LICENSE)
+[MIT](LICENSE)
